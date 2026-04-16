@@ -21,13 +21,16 @@
 #include "main.h"
 #include "dma.h"
 #include "spi.h"
+#include "tim.h"
 #include "usart.h"
+#include "usb_device.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "dac8563.h"
 #include "remote_control.h"
+#include "laserControl.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -48,8 +51,7 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-DAC8563_HandleTypeDef hdac;   
-extern RC_ctrl_t rc_ctrl;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -95,21 +97,13 @@ int main(void)
   MX_DMA_Init();
   MX_USART3_UART_Init();
   MX_SPI2_Init();
+  MX_TIM3_Init();
+  MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
 
     remote_control_init();
-    if (DAC8563_Init(&hdac,
-                     &hspi2,
-                     CS_GPIO_Port,
-                     CS_Pin,
-                     LDAC_GPIO_Port,
-                     LDAC_Pin,
-                     CLR_GPIO_Port,
-                     CLR_Pin) != HAL_OK) {
-        HAL_GPIO_WritePin(LED_R_GPIO_Port, LED_R_Pin, GPIO_PIN_SET);
-    } else {
-        (void)DAC8563_SetVoltageBoth(&hdac, 0.0f, 0.0f);
-    }
+
+    HAL_TIM_Base_Start_IT(&htim3);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -122,14 +116,8 @@ int main(void)
     float per = (float)cnt/1000.0f;
     (void)DAC8563_SetVoltageBoth(&hdac, 10.0f*per, 10.0f*(1.0f-per));
     HAL_Delay(1); */
-    static float v1 = 0.0f;
-    static float v2 = 0.0f;
-    v1-=rc_ctrl.rc.ch[2]/6600.0f;
-    v2+=rc_ctrl.rc.ch[3]/6600.0f;
-    if(v1>10.0f)v1=10.0f;
-    if(v1<-10.0f)v1=-10.0f;
-    if(v2>10.0f)v2=10.0f;
-    if(v2<-10.0f)v2=-10.0f;
+
+    
     DAC8563_SetVoltageBoth(&hdac, v1, v2);
     HAL_Delay(1);
     /* USER CODE END WHILE */
@@ -163,7 +151,7 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.PLL.PLLM = 6;
   RCC_OscInitStruct.PLL.PLLN = 168;
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
-  RCC_OscInitStruct.PLL.PLLQ = 4;
+  RCC_OscInitStruct.PLL.PLLQ = 7;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
     Error_Handler();
@@ -186,6 +174,14 @@ void SystemClock_Config(void)
 
 /* USER CODE BEGIN 4 */
 
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+    if (htim->Instance == TIM3) {
+      static int cnt =0;
+      cnt++;
+      laserUpdate();
+    }
+}
 /* USER CODE END 4 */
 
 /**
