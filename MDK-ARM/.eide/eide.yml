@@ -21,10 +21,14 @@ virtualFolder:
             - path: ../Src/gpio.c
             - path: ../Src/dma.c
             - path: ../Src/spi.c
+            - path: ../Src/tim.c
             - path: ../Src/usart.c
+            - path: ../Src/usb_device.c
+            - path: ../Src/usbd_conf.c
+            - path: ../Src/usbd_desc.c
+            - path: ../Src/usbd_cdc_if.c
             - path: ../Src/stm32f4xx_it.c
             - path: ../Src/stm32f4xx_hal_msp.c
-            - path: ../Src/dac8563.c
           folders: []
     - name: Drivers
       files: []
@@ -32,10 +36,13 @@ virtualFolder:
         - name: CMSIS
           files:
             - path: ../Src/system_stm32f4xx.c
+            - path: ../Src/dac8563.c
           folders: []
         - name: STM32F4xx_HAL_Driver
           files:
-            - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_spi.c
+            - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_pcd.c
+            - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_pcd_ex.c
+            - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_ll_usb.c
             - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_rcc.c
             - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_rcc_ex.c
             - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_flash.c
@@ -49,6 +56,9 @@ virtualFolder:
             - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_cortex.c
             - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal.c
             - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_exti.c
+            - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_spi.c
+            - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_tim.c
+            - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_tim_ex.c
             - path: ../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_uart.c
           folders: []
     - name: boards
@@ -62,6 +72,16 @@ virtualFolder:
     - name: ::CMSIS
       files: []
       folders: []
+    - name: Middlewares
+      files: []
+      folders:
+        - name: USB_Device_Library
+          files:
+            - path: ../Middlewares/ST/STM32_USB_Device_Library/Core/Src/usbd_core.c
+            - path: ../Middlewares/ST/STM32_USB_Device_Library/Core/Src/usbd_ctlreq.c
+            - path: ../Middlewares/ST/STM32_USB_Device_Library/Core/Src/usbd_ioreq.c
+            - path: ../Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Src/usbd_cdc.c
+          folders: []
 dependenceList: []
 outDir: build
 miscInfo:
@@ -82,6 +102,8 @@ targets:
         - ../Drivers/CMSIS/Include
         - ../bsp/boards
         - ../applications
+        - ../Middlewares/ST/STM32_USB_Device_Library/Core/Inc
+        - ../Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Inc
         - .cmsis/include
         - RTE/_remote_control
       libList: []
