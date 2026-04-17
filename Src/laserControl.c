@@ -1,5 +1,6 @@
 #include "laserControl.h"
 #include <math.h>
+
 DAC8563_HandleTypeDef hdac; 
 float vPitch = 0.0f;
 float vYaw = 0.0f;
@@ -15,17 +16,124 @@ typedef struct {
 } CalibSample;
 
 #define CALIB_MAX_SAMPLES 16
+#define CALIB_FLASH_MAGIC   0x43414C42u  /* 'CALB' */
+#define CALIB_FLASH_VERSION 0x00010001u
+#define CALIB_FLASH_ADDR    0x080E0000u  /* STM32F407 sector 11 */
+
 static CalibSample g_calib_samples[CALIB_MAX_SAMPLES];
 static uint8_t g_calib_sample_count = 0;
 static uint8_t g_matrix_valid = 0;
+static uint8_t g_calib_dirty = 0;
 static float g_pitch_coeff[3] = {1.0f, 0.0f, 0.0f};
 static float g_yaw_coeff[3] = {0.0f, 1.0f, 0.0f};
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t sample_count;
+    uint32_t matrix_valid;
+    float pitch_coeff[3];
+    float yaw_coeff[3];
+    CalibSample samples[CALIB_MAX_SAMPLES];
+    uint32_t crc32;
+} CalibFlashBlob;
 
 struct calibPoint{
     float pitch,yaw;
     float vPitch,vYaw;
 }pointA,pointB;
 uint8_t fireAdvise = 0;
+
+static uint32_t crc32_compute(const uint8_t *data, uint32_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (uint8_t bit = 0; bit < 8; bit++) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+static uint8_t saveCalibrationToFlash(void)
+{
+    CalibFlashBlob blob;
+    blob.magic = CALIB_FLASH_MAGIC;
+    blob.version = CALIB_FLASH_VERSION;
+    blob.sample_count = g_calib_sample_count;
+    blob.matrix_valid = g_matrix_valid;
+
+    for (uint8_t i = 0; i < 3; i++) {
+        blob.pitch_coeff[i] = g_pitch_coeff[i];
+        blob.yaw_coeff[i] = g_yaw_coeff[i];
+    }
+    for (uint8_t i = 0; i < CALIB_MAX_SAMPLES; i++) {
+        blob.samples[i] = g_calib_samples[i];
+    }
+
+    blob.crc32 = 0u;
+    blob.crc32 = crc32_compute((const uint8_t *)&blob, (uint32_t)(sizeof(CalibFlashBlob) - sizeof(uint32_t)));
+
+    HAL_FLASH_Unlock();
+
+    FLASH_EraseInitTypeDef erase = {0};
+    uint32_t sector_error = 0;
+    erase.TypeErase = FLASH_TYPEERASE_SECTORS;
+    erase.VoltageRange = FLASH_VOLTAGE_RANGE_3;
+    erase.Sector = FLASH_SECTOR_11;
+    erase.NbSectors = 1;
+
+    if (HAL_FLASHEx_Erase(&erase, &sector_error) != HAL_OK) {
+        HAL_FLASH_Lock();
+        return 0;
+    }
+
+    const uint32_t *src = (const uint32_t *)&blob;
+    uint32_t words = (uint32_t)(sizeof(CalibFlashBlob) / sizeof(uint32_t));
+    uint32_t addr = CALIB_FLASH_ADDR;
+    for (uint32_t i = 0; i < words; i++) {
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr, src[i]) != HAL_OK) {
+            HAL_FLASH_Lock();
+            return 0;
+        }
+        addr += 4u;
+    }
+
+    HAL_FLASH_Lock();
+    return 1;
+}
+
+static uint8_t loadCalibrationFromFlash(void)
+{
+    const CalibFlashBlob *blob = (const CalibFlashBlob *)CALIB_FLASH_ADDR;
+
+    if (blob->magic != CALIB_FLASH_MAGIC || blob->version != CALIB_FLASH_VERSION) {
+        return 0;
+    }
+    if (blob->sample_count > CALIB_MAX_SAMPLES) {
+        return 0;
+    }
+
+    uint32_t expected_crc = crc32_compute((const uint8_t *)blob, (uint32_t)(sizeof(CalibFlashBlob) - sizeof(uint32_t)));
+    if (expected_crc != blob->crc32) {
+        return 0;
+    }
+
+    g_calib_sample_count = (uint8_t)blob->sample_count;
+    g_matrix_valid = (uint8_t)(blob->matrix_valid ? 1u : 0u);
+    for (uint8_t i = 0; i < 3; i++) {
+        g_pitch_coeff[i] = blob->pitch_coeff[i];
+        g_yaw_coeff[i] = blob->yaw_coeff[i];
+    }
+    for (uint8_t i = 0; i < CALIB_MAX_SAMPLES; i++) {
+        g_calib_samples[i] = blob->samples[i];
+    }
+
+    g_calib_dirty = 0;
+    return 1;
+}
 
 static uint8_t solve3x3(float a[3][3], float b[3], float out[3])
 {
@@ -135,6 +243,7 @@ static void updateMatrixFromSamples(void)
         g_yaw_coeff[i] = yaw_coeff[i];
     }
     g_matrix_valid = 1;
+    g_calib_dirty = 1;
 }
 
 static void addCalibSample(float pitch, float yaw, float outPitch, float outYaw)
@@ -160,6 +269,7 @@ static void resetCalibSamples(void)
 {
     g_calib_sample_count = 0;
     g_matrix_valid = 0;
+    g_calib_dirty = 1;
 }
 
 void calibKB(void)
@@ -191,6 +301,8 @@ void laserInit(void)
     } else {
         (void)DAC8563_SetVoltageBoth(&hdac, 0.0f, 0.0f);
     }
+
+    (void)loadCalibrationFromFlash();
 }
 void laserUpdate(void)
 {
@@ -234,6 +346,16 @@ void laserUpdate(void)
         }
         laserSetAngle(Pitch_cmd, Yaw_cmd);
     }
+
+    if (lastS1 == 2 && rc_ctrl.rc.s[1] == 3 && g_matrix_valid && g_calib_dirty) {
+        if (saveCalibrationToFlash()) {
+            g_calib_dirty = 0;
+            HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_SET);
+        } else {
+            HAL_GPIO_WritePin(LED_R_GPIO_Port, LED_R_Pin, GPIO_PIN_SET);
+        }
+    }
+
     lastMode = rc_ctrl.rc.s[0];
     if(rc_ctrl.rc.s[1]==3)lastMode = 3;
     lastS1 = rc_ctrl.rc.s[1];
