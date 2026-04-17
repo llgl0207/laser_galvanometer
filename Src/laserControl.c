@@ -5,8 +5,19 @@ float vYaw = 0.0f;
 float Pitch_cmd = 0,Yaw_cmd = 0;
 float v0k=1,v0b=0;
 float v1k=1,v1b=0;
+struct calibPoint{
+    float pitch,yaw;
+    float vPitch,vYaw;
+}pointA,pointB;
 uint8_t fireAdvise = 0;
 
+void calibKB(void)
+{//根据AB两点记录的参数做线性插值
+    v0k = (pointB.vPitch - pointA.vPitch) / (pointB.pitch - pointA.pitch);
+    v0b = pointA.vPitch - v0k * pointA.pitch;
+    v1k = (pointB.vYaw - pointA.vYaw) / (pointB.yaw - pointA.yaw);
+    v1b = pointA.vYaw - v1k * pointA.yaw;
+}
 void laserInit(void)
 {
     if (DAC8563_Init(&hdac,
@@ -24,13 +35,37 @@ void laserInit(void)
 }
 void laserUpdate(void)
 {
-    if(rc_ctrl.rc.s[0]==1){
-        vPitch+=0.1f;
-    }else if(rc_ctrl.rc.s[0]==2){
-        vPitch-=0.1f;
+    static uint8_t lastMode = 0;
+    if(rc_ctrl.rc.s[0]==1||rc_ctrl.rc.s[0]==2){
+        if(lastMode == 3){
+            vYaw = 0.0f;
+            vPitch = 0.0f;
+        }
+        vPitch += rc_ctrl.rc.ch[3] * 0.0001f;
+        vYaw += rc_ctrl.rc.ch[2] * 0.0001f;
+        vPitch += rc_ctrl.rc.ch[1] * 0.00001f;
+        vYaw += rc_ctrl.rc.ch[0] * 0.00001f;
+        if(vPitch > 10.0f)vPitch = 10.0f;
+        if(vYaw > 10.0f)vYaw = 10.0f;
+        if(vPitch < -10.0f)vPitch = -10.0f;
+        if(vYaw < -10.0f)vYaw = -10.0f;
+
     }else if(rc_ctrl.rc.s[0]==3){
+        if(lastMode == 1){
+            pointA.pitch = Pitch_cmd;
+            pointA.yaw = Yaw_cmd;
+            pointA.vPitch = vPitch;
+            pointA.vYaw = vYaw;
+        }else if(lastMode == 2){
+            pointB.pitch = Pitch_cmd;
+            pointB.yaw = Yaw_cmd;
+            pointB.vPitch = vPitch;
+            pointB.vYaw = vYaw;
+            calibKB();
+        }
         laserSetAngle(Pitch_cmd, Yaw_cmd);
     }
+    lastMode = rc_ctrl.rc.s[0];
     DACoutput();
 }
 
