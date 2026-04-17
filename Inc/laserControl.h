@@ -1,11 +1,11 @@
 #ifndef LASER_CONTROL_H
 #define LASER_CONTROL_H
 
-#define ATTACH_YAW_TO 0
-#define ATTACH_PITCH_TO 1
+#define ATTACH_PITCH_TO 0
 
-#define INVERT_YAW 0
 #define INVERT_PITCH 0
+#define INVERT_YAW 1
+
 
 #include "main.h"
 #include "dma.h"
@@ -19,10 +19,14 @@
 
 extern DAC8563_HandleTypeDef hdac;   
 extern RC_ctrl_t rc_ctrl;
-extern float v1;
-extern float v2;
+extern float vPitch;
+extern float vYaw;
+extern float Pitch_cmd;
+extern float Yaw_cmd;
+extern uint8_t fireAdvise;
 
 void laserInit(void);
 void laserUpdate(void);
-
+void DACoutput(void);
+void laserSetAngle(float pitch, float yaw);
 #endif

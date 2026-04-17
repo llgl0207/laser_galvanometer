@@ -1,7 +1,11 @@
 #include "laserControl.h"
 DAC8563_HandleTypeDef hdac; 
-float v1 = 0.0f;
-float v2 = 0.0f;
+float vPitch = 0.0f;
+float vYaw = 0.0f;
+float Pitch_cmd = 0,Yaw_cmd = 0;
+float v0k=1,v0b=0;
+float v1k=1,v1b=0;
+uint8_t fireAdvise = 0;
 
 void laserInit(void)
 {
@@ -20,11 +24,42 @@ void laserInit(void)
 }
 void laserUpdate(void)
 {
-    (void)DAC8563_SetVoltageBothDMA(&hdac, 3, -1.0);
-  /* v1-=rc_ctrl.rc.ch[2]/6600.0f;
-  v2+=rc_ctrl.rc.ch[3]/6600.0f;
-  if(v1>6.9f)v1=6.9f;
-  if(v1<-5.1f)v1=-5.1f;
-  if(v2>3.8f)v2=3.8f;
-  if(v2<-8.3f)v2=-8.3f; */
+    if(rc_ctrl.rc.s[0]==1){
+        vPitch+=0.1f;
+    }else if(rc_ctrl.rc.s[0]==2){
+        vPitch-=0.1f;
+    }else if(rc_ctrl.rc.s[0]==3){
+        laserSetAngle(Pitch_cmd, Yaw_cmd);
+    }
+    DACoutput();
+}
+
+void DACoutput(void)
+{
+#if ATTACH_PITCH_TO == 0
+    #if INVERT_PITCH == 0 && INVERT_YAW == 0
+        (void)DAC8563_SetVoltageBothDMA(&hdac, vPitch, vYaw);
+    #elif INVERT_PITCH == 1 && INVERT_YAW == 0
+    (void)DAC8563_SetVoltageBothDMA(&hdac, -vPitch, vYaw);
+    #elif INVERT_PITCH == 0 && INVERT_YAW == 1
+    (void)DAC8563_SetVoltageBothDMA(&hdac, vPitch, -vYaw);
+    #elif INVERT_PITCH == 1 && INVERT_YAW == 1
+    (void)DAC8563_SetVoltageBothDMA(&hdac, -vPitch, -vYaw);
+    #endif
+#elif ATTACH_PITCH_TO == 1
+    #if INVERT_PITCH == 0 && INVERT_YAW == 0
+        (void)DAC8563_SetVoltageBothDMA(&hdac, vYaw, vPitch);
+    #elif INVERT_PITCH == 1 && INVERT_YAW == 0
+    (void)DAC8563_SetVoltageBothDMA(&hdac, vYaw, -vPitch);
+    #elif INVERT_PITCH == 0 && INVERT_YAW == 1
+    (void)DAC8563_SetVoltageBothDMA(&hdac, -vYaw, vPitch);
+    #elif INVERT_PITCH == 1 && INVERT_YAW == 1
+    (void)DAC8563_SetVoltageBothDMA(&hdac, -vYaw, -vPitch);
+    #endif
+#endif
+}
+
+void laserSetAngle(float pitch, float yaw){
+    vPitch=v0k*pitch+v0b;
+    vYaw=v1k*yaw+v1b;
 }

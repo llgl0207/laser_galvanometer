@@ -52,9 +52,7 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-float Pitch_cmd = 0,Yaw_cmd = 0;
-float targetPitch = 0, targetYaw = 0;
-uint8_t fireAdvise = 0;
+
 typedef struct
 {
 	uint8_t head;
@@ -205,8 +203,8 @@ void CDC_Receive_Callback(uint8_t *Buf, uint32_t *Len){
 		  send_packet.head = 0xFF;
 		  send_packet.pitch = Pitch_cmd;
 		  send_packet.yaw = Yaw_cmd;
-		  send_packet.x_voltage = targetYaw;
-		  send_packet.y_voltage = targetPitch;
+		  send_packet.x_voltage = vPitch;
+		  send_packet.y_voltage = vYaw;
 		  send_packet.end = 0xFE;
 		  memcpy(&send_packet, txBuffer, sizeof(Send_Packet));
 		  CDC_Transmit_FS(txBuffer, sizeof(Send_Packet));

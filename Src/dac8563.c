@@ -6,6 +6,8 @@ static uint32_t DAC8563_BuildCommand(uint8_t command, uint8_t address, uint16_t 
 static uint16_t DAC8563_VoltageToCode(float voltage);
 static HAL_StatusTypeDef DAC8563_Transmit(DAC8563_HandleTypeDef *hdac, const uint8_t *data, uint16_t size);
 static DAC8563_HandleTypeDef *s_dma_owner = NULL;
+static uint8_t s_dma_stage = 0;
+static uint8_t s_dma_frames[2][3];
 
 /* 初始化DAC8563 */
 HAL_StatusTypeDef DAC8563_Init(DAC8563_HandleTypeDef *hdac, 
@@ -166,33 +168,31 @@ HAL_StatusTypeDef DAC8563_SetVoltageBothDMA(DAC8563_HandleTypeDef *hdac,
     if (voltage_b < DAC_OUTPUT_MIN_VOLTAGE) voltage_b = DAC_OUTPUT_MIN_VOLTAGE;
     if (voltage_b > DAC_OUTPUT_MAX_VOLTAGE) voltage_b = DAC_OUTPUT_MAX_VOLTAGE;
     
-    /* 转换为DAC代码 */
+    if (hdac->spi_busy) return HAL_BUSY;
+
+    /* 连续两帧各自更新A/B，并在帧间拉高CS，保证每个24bit命令被可靠锁存 */
     uint16_t code_a = DAC8563_VoltageToCode(voltage_a);
     uint16_t code_b = DAC8563_VoltageToCode(voltage_b);
-    
-    /* 仅用于快速演示：连续两帧立即更新A/B */
     uint32_t cmd_a = DAC8563_BuildCommand(DAC8563_CMD_WRITE_INPUT_N_UPDATE_N, DAC8563_ADDR_DAC_A, code_a);
     uint32_t cmd_b = DAC8563_BuildCommand(DAC8563_CMD_WRITE_INPUT_N_UPDATE_N, DAC8563_ADDR_DAC_B, code_b);
-    
-    static uint8_t tx_data[6];
-    
-    tx_data[0] = (cmd_a >> 16) & 0xFF;
-    tx_data[1] = (cmd_a >> 8) & 0xFF;
-    tx_data[2] = cmd_a & 0xFF;
-    tx_data[3] = (cmd_b >> 16) & 0xFF;
-    tx_data[4] = (cmd_b >> 8) & 0xFF;
-    tx_data[5] = cmd_b & 0xFF;
-    
-    if (hdac->spi_busy) return HAL_BUSY;
+
+    s_dma_frames[0][0] = (uint8_t)((cmd_a >> 16) & 0xFFu);
+    s_dma_frames[0][1] = (uint8_t)((cmd_a >> 8) & 0xFFu);
+    s_dma_frames[0][2] = (uint8_t)(cmd_a & 0xFFu);
+    s_dma_frames[1][0] = (uint8_t)((cmd_b >> 16) & 0xFFu);
+    s_dma_frames[1][1] = (uint8_t)((cmd_b >> 8) & 0xFFu);
+    s_dma_frames[1][2] = (uint8_t)(cmd_b & 0xFFu);
 
     hdac->spi_busy = 1;
     s_dma_owner = hdac;
+    s_dma_stage = 0;
     DAC8563_CS_Low(hdac);
 
-    HAL_StatusTypeDef status = HAL_SPI_Transmit_DMA(hdac->hspi, tx_data, 6);
+    HAL_StatusTypeDef status = HAL_SPI_Transmit_DMA(hdac->hspi, s_dma_frames[0], 3);
     if (status != HAL_OK) {
         DAC8563_CS_High(hdac);
         hdac->spi_busy = 0;
+        s_dma_stage = 0;
         s_dma_owner = NULL;
     }
 
@@ -202,7 +202,21 @@ HAL_StatusTypeDef DAC8563_SetVoltageBothDMA(DAC8563_HandleTypeDef *hdac,
 void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi) {
     if (s_dma_owner != NULL && s_dma_owner->hspi == hspi) {
         DAC8563_CS_High(s_dma_owner);
+
+        if (s_dma_stage == 0) {
+            s_dma_stage = 1;
+            DAC8563_CS_Low(s_dma_owner);
+            if (HAL_SPI_Transmit_DMA(s_dma_owner->hspi, s_dma_frames[1], 3) != HAL_OK) {
+                DAC8563_CS_High(s_dma_owner);
+                s_dma_owner->spi_busy = 0;
+                s_dma_stage = 0;
+                s_dma_owner = NULL;
+            }
+            return;
+        }
+
         s_dma_owner->spi_busy = 0;
+        s_dma_stage = 0;
         s_dma_owner = NULL;
     }
 }
@@ -211,6 +225,7 @@ void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *hspi) {
     if (s_dma_owner != NULL && s_dma_owner->hspi == hspi) {
         DAC8563_CS_High(s_dma_owner);
         s_dma_owner->spi_busy = 0;
+        s_dma_stage = 0;
         s_dma_owner = NULL;
     }
 }
