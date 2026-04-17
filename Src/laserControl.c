@@ -4,7 +4,6 @@
 DAC8563_HandleTypeDef hdac; 
 float vPitch = 0.0f;
 float vYaw = 0.0f;
-float Pitch_cmd = 0,Yaw_cmd = 0;
 float v0k=1,v0b=0;
 float v1k=1,v1b=0;
 
@@ -22,8 +21,27 @@ typedef struct {
     uint8_t reserve;
 } TriIndex;
 
-#define CALIB_MAX_SAMPLES 16
-#define CALIB_MAX_TRIANGLES 48
+typedef struct {
+    float x;
+    float y;
+} BWPoint;
+
+typedef struct {
+    int16_t a;
+    int16_t b;
+    int16_t c;
+} BWTriangle;
+
+typedef struct {
+    int16_t a;
+    int16_t b;
+} BWEdge;
+
+#define CALIB_MAX_SAMPLES 64
+#define CALIB_MAX_TRIANGLES 300
+#define BW_MAX_POINTS (CALIB_MAX_SAMPLES + 3)
+#define BW_MAX_TRI_WORK (CALIB_MAX_TRIANGLES + CALIB_MAX_SAMPLES)
+#define BW_MAX_EDGE_WORK (BW_MAX_TRI_WORK * 3)
 #define CALIB_FLASH_MAGIC   0x43414C42u  /* 'CALB' */
 #define CALIB_FLASH_VERSION 0x00020000u
 #define CALIB_FLASH_ADDR    0x080E0000u  /* STM32F407 sector 11 */
@@ -31,12 +49,16 @@ typedef struct {
 static CalibSample g_calib_samples[CALIB_MAX_SAMPLES];
 static TriIndex g_triangles[CALIB_MAX_TRIANGLES];
 static uint8_t g_calib_sample_count = 0;
-static uint8_t g_triangle_count = 0;
+static uint16_t g_triangle_count = 0;
 static uint8_t g_triangulation_valid = 0;
 static uint8_t g_matrix_valid = 0;
 static uint8_t g_calib_dirty = 0;
 static float g_pitch_coeff[3] = {1.0f, 0.0f, 0.0f};
 static float g_yaw_coeff[3] = {0.0f, 1.0f, 0.0f};
+static BWPoint g_bw_points[BW_MAX_POINTS];
+static BWTriangle g_bw_triangles[BW_MAX_TRI_WORK];
+static uint8_t g_bw_tri_active[BW_MAX_TRI_WORK];
+static BWEdge g_bw_polygon[BW_MAX_EDGE_WORK];
 
 typedef struct {
     uint32_t magic;
@@ -56,7 +78,6 @@ struct calibPoint{
     float pitch,yaw;
     float vPitch,vYaw;
 }pointA,pointB;
-uint8_t fireAdvise = 0;
 
 static uint32_t crc32_compute(const uint8_t *data, uint32_t len)
 {
@@ -88,7 +109,7 @@ static uint8_t saveCalibrationToFlash(void)
     for (uint8_t i = 0; i < CALIB_MAX_SAMPLES; i++) {
         blob.samples[i] = g_calib_samples[i];
     }
-    for (uint8_t i = 0; i < CALIB_MAX_TRIANGLES; i++) {
+    for (uint16_t i = 0; i < CALIB_MAX_TRIANGLES; i++) {
         blob.triangles[i] = g_triangles[i];
     }
 
@@ -144,7 +165,7 @@ static uint8_t loadCalibrationFromFlash(void)
     }
 
     g_calib_sample_count = (uint8_t)blob->sample_count;
-    g_triangle_count = (uint8_t)blob->triangle_count;
+    g_triangle_count = (uint16_t)blob->triangle_count;
     g_triangulation_valid = (uint8_t)(blob->triangulation_valid ? 1u : 0u);
     g_matrix_valid = (uint8_t)(blob->matrix_valid ? 1u : 0u);
     for (uint8_t i = 0; i < 3; i++) {
@@ -154,7 +175,7 @@ static uint8_t loadCalibrationFromFlash(void)
     for (uint8_t i = 0; i < CALIB_MAX_SAMPLES; i++) {
         g_calib_samples[i] = blob->samples[i];
     }
-    for (uint8_t i = 0; i < CALIB_MAX_TRIANGLES; i++) {
+    for (uint16_t i = 0; i < CALIB_MAX_TRIANGLES; i++) {
         g_triangles[i] = blob->triangles[i];
     }
 
@@ -180,6 +201,66 @@ static uint8_t solveBarycentric(uint8_t i0, uint8_t i1, uint8_t i2, float x, flo
     return 1;
 }
 
+static float orient2d(const BWPoint *p0, const BWPoint *p1, const BWPoint *p2)
+{
+    return (p1->x - p0->x) * (p2->y - p0->y) - (p1->y - p0->y) * (p2->x - p0->x);
+}
+
+static uint8_t pointInCircumcircle(const BWPoint *pts, int16_t ia, int16_t ib, int16_t ic, int16_t ip)
+{
+    const BWPoint *a = &pts[ia];
+    const BWPoint *b = &pts[ib];
+    const BWPoint *c = &pts[ic];
+    const BWPoint *p = &pts[ip];
+
+    float ax = a->x - p->x;
+    float ay = a->y - p->y;
+    float bx = b->x - p->x;
+    float by = b->y - p->y;
+    float cx = c->x - p->x;
+    float cy = c->y - p->y;
+
+    float det = (ax * ax + ay * ay) * (bx * cy - by * cx)
+              - (bx * bx + by * by) * (ax * cy - ay * cx)
+              + (cx * cx + cy * cy) * (ax * by - ay * bx);
+
+    float ori = orient2d(a, b, c);
+    if (ori > 0.0f) {
+        return (det > 1e-6f) ? 1u : 0u;
+    }
+    return (det < -1e-6f) ? 1u : 0u;
+}
+
+static void polygonAddOrCancelEdge(BWEdge *polygon, uint16_t *polyCount, int16_t a, int16_t b)
+{
+    for (uint16_t i = 0; i < *polyCount; i++) {
+        if (polygon[i].a == b && polygon[i].b == a) {
+            polygon[i] = polygon[*polyCount - 1u];
+            (*polyCount)--;
+            return;
+        }
+    }
+
+    if (*polyCount < BW_MAX_EDGE_WORK) {
+        polygon[*polyCount].a = a;
+        polygon[*polyCount].b = b;
+        (*polyCount)++;
+    }
+}
+
+static uint16_t compactActiveTriangles(BWTriangle *tris, uint8_t *active, uint16_t count)
+{
+    uint16_t out = 0;
+    for (uint16_t i = 0; i < count; i++) {
+        if (active[i]) {
+            tris[out] = tris[i];
+            active[out] = 1;
+            out++;
+        }
+    }
+    return out;
+}
+
 static void rebuildTriangulation(void)
 {
     g_triangle_count = 0;
@@ -189,64 +270,109 @@ static void rebuildTriangulation(void)
         return;
     }
 
+    float minx = g_calib_samples[0].pitch;
+    float maxx = g_calib_samples[0].pitch;
+    float miny = g_calib_samples[0].yaw;
+    float maxy = g_calib_samples[0].yaw;
+
     for (uint8_t i = 0; i < g_calib_sample_count; i++) {
-        for (uint8_t j = (uint8_t)(i + 1); j < g_calib_sample_count; j++) {
-            for (uint8_t k = (uint8_t)(j + 1); k < g_calib_sample_count; k++) {
-                float ax = g_calib_samples[i].pitch;
-                float ay = g_calib_samples[i].yaw;
-                float bx = g_calib_samples[j].pitch;
-                float by = g_calib_samples[j].yaw;
-                float cx = g_calib_samples[k].pitch;
-                float cy = g_calib_samples[k].yaw;
+        if (g_calib_samples[i].pitch < minx) minx = g_calib_samples[i].pitch;
+        if (g_calib_samples[i].pitch > maxx) maxx = g_calib_samples[i].pitch;
+        if (g_calib_samples[i].yaw < miny) miny = g_calib_samples[i].yaw;
+        if (g_calib_samples[i].yaw > maxy) maxy = g_calib_samples[i].yaw;
 
-                float area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-                if (fabsf(area2) < 1e-6f) {
-                    continue;
-                }
+        g_bw_points[(uint16_t)(i + 3u)].x = g_calib_samples[i].pitch;
+        g_bw_points[(uint16_t)(i + 3u)].y = g_calib_samples[i].yaw;
+    }
 
-                float d = 2.0f * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
-                if (fabsf(d) < 1e-6f) {
-                    continue;
-                }
+    float dx = maxx - minx;
+    float dy = maxy - miny;
+    float dmax = (dx > dy) ? dx : dy;
+    if (dmax < 1.0f) {
+        dmax = 1.0f;
+    }
+    float midx = 0.5f * (minx + maxx);
+    float midy = 0.5f * (miny + maxy);
 
-                float a2 = ax * ax + ay * ay;
-                float b2 = bx * bx + by * by;
-                float c2 = cx * cx + cy * cy;
-                float ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
-                float uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
-                float r2 = (ux - ax) * (ux - ax) + (uy - ay) * (uy - ay);
+    g_bw_points[0].x = midx - 20.0f * dmax;
+    g_bw_points[0].y = midy - dmax;
+    g_bw_points[1].x = midx;
+    g_bw_points[1].y = midy + 20.0f * dmax;
+    g_bw_points[2].x = midx + 20.0f * dmax;
+    g_bw_points[2].y = midy - dmax;
 
-                uint8_t valid = 1;
-                for (uint8_t m = 0; m < g_calib_sample_count; m++) {
-                    if (m == i || m == j || m == k) {
-                        continue;
-                    }
-                    float dx = g_calib_samples[m].pitch - ux;
-                    float dy = g_calib_samples[m].yaw - uy;
-                    float dist2 = dx * dx + dy * dy;
-                    if (dist2 < (r2 - 1e-5f)) {
-                        valid = 0;
-                        break;
-                    }
-                }
+    uint16_t triCount = 1;
+    g_bw_triangles[0].a = 0;
+    g_bw_triangles[0].b = 1;
+    g_bw_triangles[0].c = 2;
+    g_bw_tri_active[0] = 1;
 
-                if (valid) {
-                    if (g_triangle_count >= CALIB_MAX_TRIANGLES) {
-                        g_triangulation_valid = (g_triangle_count > 0) ? 1 : 0;
-                        g_calib_dirty = 1;
-                        return;
-                    }
-                    g_triangles[g_triangle_count].i0 = i;
-                    g_triangles[g_triangle_count].i1 = j;
-                    g_triangles[g_triangle_count].i2 = k;
-                    g_triangles[g_triangle_count].reserve = 0;
-                    g_triangle_count++;
-                }
+    for (uint16_t p = 3; p < (uint16_t)(g_calib_sample_count + 3u); p++) {
+        uint16_t polyCount = 0;
+
+        for (uint16_t t = 0; t < triCount; t++) {
+            if (!g_bw_tri_active[t]) {
+                continue;
             }
+
+            if (pointInCircumcircle(g_bw_points,
+                                    g_bw_triangles[t].a,
+                                    g_bw_triangles[t].b,
+                                    g_bw_triangles[t].c,
+                                    (int16_t)p)) {
+                g_bw_tri_active[t] = 0;
+
+                polygonAddOrCancelEdge(g_bw_polygon, &polyCount, g_bw_triangles[t].a, g_bw_triangles[t].b);
+                polygonAddOrCancelEdge(g_bw_polygon, &polyCount, g_bw_triangles[t].b, g_bw_triangles[t].c);
+                polygonAddOrCancelEdge(g_bw_polygon, &polyCount, g_bw_triangles[t].c, g_bw_triangles[t].a);
+            }
+        }
+
+        triCount = compactActiveTriangles(g_bw_triangles, g_bw_tri_active, triCount);
+
+        for (uint16_t e = 0; e < polyCount; e++) {
+            if (triCount >= BW_MAX_TRI_WORK) {
+                break;
+            }
+
+            int16_t a = g_bw_polygon[e].a;
+            int16_t b = g_bw_polygon[e].b;
+            if (orient2d(&g_bw_points[a], &g_bw_points[b], &g_bw_points[p]) < 0.0f) {
+                int16_t tmp = a;
+                a = b;
+                b = tmp;
+            }
+
+            g_bw_triangles[triCount].a = a;
+            g_bw_triangles[triCount].b = b;
+            g_bw_triangles[triCount].c = (int16_t)p;
+            g_bw_tri_active[triCount] = 1;
+            triCount++;
         }
     }
 
-    g_triangulation_valid = (g_triangle_count > 0) ? 1 : 0;
+    triCount = compactActiveTriangles(g_bw_triangles, g_bw_tri_active, triCount);
+
+    for (uint16_t t = 0; t < triCount; t++) {
+        int16_t a = g_bw_triangles[t].a;
+        int16_t b = g_bw_triangles[t].b;
+        int16_t c = g_bw_triangles[t].c;
+        if (a < 3 || b < 3 || c < 3) {
+            continue;
+        }
+
+        if (g_triangle_count >= CALIB_MAX_TRIANGLES) {
+            break;
+        }
+
+        g_triangles[g_triangle_count].i0 = (uint8_t)(a - 3);
+        g_triangles[g_triangle_count].i1 = (uint8_t)(b - 3);
+        g_triangles[g_triangle_count].i2 = (uint8_t)(c - 3);
+        g_triangles[g_triangle_count].reserve = 0;
+        g_triangle_count++;
+    }
+
+    g_triangulation_valid = (g_triangle_count > 0u) ? 1u : 0u;
     g_calib_dirty = 1;
 }
 
@@ -260,7 +386,7 @@ static uint8_t interpolateByTriangulation(float pitch, float yaw, float *outPitc
     float best_area = 0.0f;
     float best_l0 = 0.0f, best_l1 = 0.0f, best_l2 = 0.0f;
 
-    for (uint8_t t = 0; t < g_triangle_count; t++) {
+    for (uint16_t t = 0; t < g_triangle_count; t++) {
         float l0, l1, l2;
         if (!solveBarycentric(g_triangles[t].i0, g_triangles[t].i1, g_triangles[t].i2, pitch, yaw, &l0, &l1, &l2)) {
             continue;
@@ -484,7 +610,7 @@ void laserUpdate(void)
             vYaw = 0.0f;
             vPitch = 0.0f;
         }
-        vPitch += rc_ctrl.rc.ch[3] * 0.0001f;
+        //vPitch += rc_ctrl.rc.ch[3] * 0.0001f;
         vYaw += rc_ctrl.rc.ch[2] * 0.0001f;
         vPitch += rc_ctrl.rc.ch[1] * 0.00001f;
         vYaw += rc_ctrl.rc.ch[0] * 0.00001f;

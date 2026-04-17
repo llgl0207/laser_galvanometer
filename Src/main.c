@@ -52,7 +52,9 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-
+float Pitch_cmd = 0,Yaw_cmd = 0;
+float targetPitch = 0, targetYaw = 0;
+uint8_t fireAdvise = 0;
 typedef struct
 {
 	uint8_t head;
@@ -65,6 +67,7 @@ typedef struct
 }Send_Packet;
 Send_Packet send_packet;
 uint8_t txBuffer[256] = {0};
+volatile uint8_t laser_update_pending = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -123,6 +126,10 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    if (laser_update_pending) {
+      laser_update_pending = 0;
+      laserUpdate();
+    }
     HAL_Delay(1);
     /* USER CODE END WHILE */
 
@@ -181,14 +188,12 @@ void SystemClock_Config(void)
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance == TIM3) {
-      static int cnt =0;
-      cnt++;
-      laserUpdate();
+      laser_update_pending = 1;
     }
 }
 
 void CDC_Receive_Callback(uint8_t *Buf, uint32_t *Len){
-  if(Buf[0] == 0xFF && Buf[10] == 0xFE)
+  if (*Len >= 11 && Buf[0] == 0xFF && Buf[10] == 0xFE)
 	  {
 		  fireAdvise = Buf[1];
 		  if(fireAdvise) HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_SET);
@@ -203,14 +208,12 @@ void CDC_Receive_Callback(uint8_t *Buf, uint32_t *Len){
 		  send_packet.head = 0xFF;
 		  send_packet.pitch = Pitch_cmd;
 		  send_packet.yaw = Yaw_cmd;
-		  send_packet.x_voltage = vPitch;
-		  send_packet.y_voltage = vYaw;
+		  send_packet.x_voltage = targetYaw;
+		  send_packet.y_voltage = targetPitch;
 		  send_packet.end = 0xFE;
-		  memcpy(&send_packet, txBuffer, sizeof(Send_Packet));
+      memcpy(txBuffer, &send_packet, sizeof(Send_Packet));
 		  CDC_Transmit_FS(txBuffer, sizeof(Send_Packet));
 	  }
-    CDC_Transmit_FS(txBuffer, sizeof(txBuffer));
-    
 }
 /* USER CODE END 4 */
 
