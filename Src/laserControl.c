@@ -20,7 +20,7 @@ void laserInit(void)
 }
 void laserUpdate(void)
 {
-    (void)DAC8563_SetVoltageBoth(&hdac, v1, v2);
+    (void)DAC8563_SetVoltageBothDMA(&hdac, 3, -1.0);
   /* v1-=rc_ctrl.rc.ch[2]/6600.0f;
   v2+=rc_ctrl.rc.ch[3]/6600.0f;
   if(v1>6.9f)v1=6.9f;

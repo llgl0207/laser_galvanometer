@@ -117,7 +117,7 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
     remote_control_init();
-
+    laserInit();
     HAL_TIM_Base_Start_IT(&htim3);
   /* USER CODE END 2 */
 
@@ -125,15 +125,6 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    /* static int cnt =0;
-    cnt++;
-    if(cnt>1000)cnt=0;
-    float per = (float)cnt/1000.0f;
-    (void)DAC8563_SetVoltageBoth(&hdac, 10.0f*per, 10.0f*(1.0f-per));
-    HAL_Delay(1); */
-
-    
-    DAC8563_SetVoltageBoth(&hdac, v1, v2);
     HAL_Delay(1);
     /* USER CODE END WHILE */
 
