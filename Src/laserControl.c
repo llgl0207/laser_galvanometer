@@ -36,7 +36,7 @@ void laserInit(void)
 void laserUpdate(void)
 {
     static uint8_t lastMode = 0;
-    if(rc_ctrl.rc.s[0]==1||rc_ctrl.rc.s[0]==2){
+    if(rc_ctrl.rc.s[1]==1&&(rc_ctrl.rc.s[0]==1||rc_ctrl.rc.s[0]==2)){
         if(lastMode == 3){
             vYaw = 0.0f;
             vPitch = 0.0f;
@@ -50,7 +50,7 @@ void laserUpdate(void)
         if(vPitch < -10.0f)vPitch = -10.0f;
         if(vYaw < -10.0f)vYaw = -10.0f;
 
-    }else if(rc_ctrl.rc.s[0]==3){
+    }else if(rc_ctrl.rc.s[0]==3||rc_ctrl.rc.s[1]!=1){
         if(lastMode == 1){
             pointA.pitch = Pitch_cmd;
             pointA.yaw = Yaw_cmd;
@@ -66,6 +66,7 @@ void laserUpdate(void)
         laserSetAngle(Pitch_cmd, Yaw_cmd);
     }
     lastMode = rc_ctrl.rc.s[0];
+    if(rc_ctrl.rc.s[1]!=1)lastMode = 3;
     DACoutput();
 }
 
