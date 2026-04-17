@@ -1,22 +1,181 @@
 #include "laserControl.h"
+#include <math.h>
 DAC8563_HandleTypeDef hdac; 
 float vPitch = 0.0f;
 float vYaw = 0.0f;
 float Pitch_cmd = 0,Yaw_cmd = 0;
 float v0k=1,v0b=0;
 float v1k=1,v1b=0;
+
+typedef struct {
+    float pitch;
+    float yaw;
+    float vPitch;
+    float vYaw;
+} CalibSample;
+
+#define CALIB_MAX_SAMPLES 16
+static CalibSample g_calib_samples[CALIB_MAX_SAMPLES];
+static uint8_t g_calib_sample_count = 0;
+static uint8_t g_matrix_valid = 0;
+static float g_pitch_coeff[3] = {1.0f, 0.0f, 0.0f};
+static float g_yaw_coeff[3] = {0.0f, 1.0f, 0.0f};
+
 struct calibPoint{
     float pitch,yaw;
     float vPitch,vYaw;
 }pointA,pointB;
 uint8_t fireAdvise = 0;
 
+static uint8_t solve3x3(float a[3][3], float b[3], float out[3])
+{
+    float aug[3][4];
+    for (uint8_t i = 0; i < 3; i++) {
+        for (uint8_t j = 0; j < 3; j++) {
+            aug[i][j] = a[i][j];
+        }
+        aug[i][3] = b[i];
+    }
+
+    for (uint8_t col = 0; col < 3; col++) {
+        uint8_t pivot = col;
+        float maxv = fabsf(aug[col][col]);
+        for (uint8_t r = (uint8_t)(col + 1); r < 3; r++) {
+            float v = fabsf(aug[r][col]);
+            if (v > maxv) {
+                maxv = v;
+                pivot = r;
+            }
+        }
+        if (maxv < 1e-6f) {
+            return 0;
+        }
+        if (pivot != col) {
+            for (uint8_t c = col; c < 4; c++) {
+                float tmp = aug[col][c];
+                aug[col][c] = aug[pivot][c];
+                aug[pivot][c] = tmp;
+            }
+        }
+
+        float diag = aug[col][col];
+        for (uint8_t c = col; c < 4; c++) {
+            aug[col][c] /= diag;
+        }
+
+        for (uint8_t r = 0; r < 3; r++) {
+            if (r == col) {
+                continue;
+            }
+            float factor = aug[r][col];
+            for (uint8_t c = col; c < 4; c++) {
+                aug[r][c] -= factor * aug[col][c];
+            }
+        }
+    }
+
+    out[0] = aug[0][3];
+    out[1] = aug[1][3];
+    out[2] = aug[2][3];
+    return 1;
+}
+
+static void updateMatrixFromSamples(void)
+{
+    if (g_calib_sample_count < 3) {
+        g_matrix_valid = 0;
+        return;
+    }
+
+    float ata[3][3] = {{0.0f}};
+    float atb_pitch[3] = {0.0f, 0.0f, 0.0f};
+    float atb_yaw[3] = {0.0f, 0.0f, 0.0f};
+
+    for (uint8_t i = 0; i < g_calib_sample_count; i++) {
+        float x[3] = {
+            g_calib_samples[i].pitch,
+            g_calib_samples[i].yaw,
+            1.0f
+        };
+
+        for (uint8_t r = 0; r < 3; r++) {
+            for (uint8_t c = 0; c < 3; c++) {
+                ata[r][c] += x[r] * x[c];
+            }
+        }
+
+        for (uint8_t r = 0; r < 3; r++) {
+            atb_pitch[r] += x[r] * g_calib_samples[i].vPitch;
+            atb_yaw[r] += x[r] * g_calib_samples[i].vYaw;
+        }
+    }
+
+    float ata_for_pitch[3][3];
+    float ata_for_yaw[3][3];
+    for (uint8_t r = 0; r < 3; r++) {
+        for (uint8_t c = 0; c < 3; c++) {
+            ata_for_pitch[r][c] = ata[r][c];
+            ata_for_yaw[r][c] = ata[r][c];
+        }
+    }
+
+    float pitch_coeff[3];
+    float yaw_coeff[3];
+    if (!solve3x3(ata_for_pitch, atb_pitch, pitch_coeff)) {
+        g_matrix_valid = 0;
+        return;
+    }
+    if (!solve3x3(ata_for_yaw, atb_yaw, yaw_coeff)) {
+        g_matrix_valid = 0;
+        return;
+    }
+
+    for (uint8_t i = 0; i < 3; i++) {
+        g_pitch_coeff[i] = pitch_coeff[i];
+        g_yaw_coeff[i] = yaw_coeff[i];
+    }
+    g_matrix_valid = 1;
+}
+
+static void addCalibSample(float pitch, float yaw, float outPitch, float outYaw)
+{
+    if (g_calib_sample_count < CALIB_MAX_SAMPLES) {
+        g_calib_samples[g_calib_sample_count].pitch = pitch;
+        g_calib_samples[g_calib_sample_count].yaw = yaw;
+        g_calib_samples[g_calib_sample_count].vPitch = outPitch;
+        g_calib_samples[g_calib_sample_count].vYaw = outYaw;
+        g_calib_sample_count++;
+    } else {
+        for (uint8_t i = 1; i < CALIB_MAX_SAMPLES; i++) {
+            g_calib_samples[i - 1] = g_calib_samples[i];
+        }
+        g_calib_samples[CALIB_MAX_SAMPLES - 1].pitch = pitch;
+        g_calib_samples[CALIB_MAX_SAMPLES - 1].yaw = yaw;
+        g_calib_samples[CALIB_MAX_SAMPLES - 1].vPitch = outPitch;
+        g_calib_samples[CALIB_MAX_SAMPLES - 1].vYaw = outYaw;
+    }
+}
+
+static void resetCalibSamples(void)
+{
+    g_calib_sample_count = 0;
+    g_matrix_valid = 0;
+}
+
 void calibKB(void)
 {//根据AB两点记录的参数做线性插值
-    v0k = (pointB.vPitch - pointA.vPitch) / (pointB.pitch - pointA.pitch);
-    v0b = pointA.vPitch - v0k * pointA.pitch;
-    v1k = (pointB.vYaw - pointA.vYaw) / (pointB.yaw - pointA.yaw);
-    v1b = pointA.vYaw - v1k * pointA.yaw;
+    float dp = pointB.pitch - pointA.pitch;
+    float dy = pointB.yaw - pointA.yaw;
+
+    if (fabsf(dp) > 1e-6f) {
+        v0k = (pointB.vPitch - pointA.vPitch) / dp;
+        v0b = pointA.vPitch - v0k * pointA.pitch;
+    }
+
+    if (fabsf(dy) > 1e-6f) {
+        v1k = (pointB.vYaw - pointA.vYaw) / dy;
+        v1b = pointA.vYaw - v1k * pointA.yaw;
+    }
 }
 void laserInit(void)
 {
@@ -36,7 +195,10 @@ void laserInit(void)
 void laserUpdate(void)
 {
     static uint8_t lastMode = 0;
-    if(rc_ctrl.rc.s[1]==1&&(rc_ctrl.rc.s[0]==1||rc_ctrl.rc.s[0]==2)){
+    static uint8_t lastS1 = 0;
+    uint8_t isManualCalib = (rc_ctrl.rc.s[0]==1 || rc_ctrl.rc.s[0]==2) && (rc_ctrl.rc.s[1]==1 || rc_ctrl.rc.s[1]==2);
+
+    if(isManualCalib){
         if(lastMode == 3){
             vYaw = 0.0f;
             vPitch = 0.0f;
@@ -51,22 +213,30 @@ void laserUpdate(void)
         if(vYaw < -10.0f)vYaw = -10.0f;
 
     }else if(rc_ctrl.rc.s[0]==3||rc_ctrl.rc.s[1]!=1){
-        if(lastMode == 1){
+        if(lastS1 == 1 && lastMode == 1){
             pointA.pitch = Pitch_cmd;
             pointA.yaw = Yaw_cmd;
             pointA.vPitch = vPitch;
             pointA.vYaw = vYaw;
-        }else if(lastMode == 2){
+        }else if(lastS1 == 1 && lastMode == 2){
             pointB.pitch = Pitch_cmd;
             pointB.yaw = Yaw_cmd;
             pointB.vPitch = vPitch;
             pointB.vYaw = vYaw;
             calibKB();
+
+            resetCalibSamples();
+            addCalibSample(pointA.pitch, pointA.yaw, pointA.vPitch, pointA.vYaw);
+            addCalibSample(pointB.pitch, pointB.yaw, pointB.vPitch, pointB.vYaw);
+        }else if(lastS1 == 2 && (lastMode == 1 || lastMode == 2)){
+            addCalibSample(Pitch_cmd, Yaw_cmd, vPitch, vYaw);
+            updateMatrixFromSamples();
         }
         laserSetAngle(Pitch_cmd, Yaw_cmd);
     }
     lastMode = rc_ctrl.rc.s[0];
-    if(rc_ctrl.rc.s[1]!=1)lastMode = 3;
+    if(rc_ctrl.rc.s[1]==3)lastMode = 3;
+    lastS1 = rc_ctrl.rc.s[1];
     DACoutput();
 }
 
@@ -96,6 +266,11 @@ void DACoutput(void)
 }
 
 void laserSetAngle(float pitch, float yaw){
-    vPitch=v0k*pitch+v0b;
-    vYaw=v1k*yaw+v1b;
+    if (g_matrix_valid) {
+        vPitch = g_pitch_coeff[0] * pitch + g_pitch_coeff[1] * yaw + g_pitch_coeff[2];
+        vYaw = g_yaw_coeff[0] * pitch + g_yaw_coeff[1] * yaw + g_yaw_coeff[2];
+    } else {
+        vPitch = v0k * pitch + v0b;
+        vYaw = v1k * yaw + v1b;
+    }
 }
