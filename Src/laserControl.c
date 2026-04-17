@@ -15,13 +15,24 @@ typedef struct {
     float vYaw;
 } CalibSample;
 
+typedef struct {
+    uint8_t i0;
+    uint8_t i1;
+    uint8_t i2;
+    uint8_t reserve;
+} TriIndex;
+
 #define CALIB_MAX_SAMPLES 16
+#define CALIB_MAX_TRIANGLES 48
 #define CALIB_FLASH_MAGIC   0x43414C42u  /* 'CALB' */
-#define CALIB_FLASH_VERSION 0x00010001u
+#define CALIB_FLASH_VERSION 0x00020000u
 #define CALIB_FLASH_ADDR    0x080E0000u  /* STM32F407 sector 11 */
 
 static CalibSample g_calib_samples[CALIB_MAX_SAMPLES];
+static TriIndex g_triangles[CALIB_MAX_TRIANGLES];
 static uint8_t g_calib_sample_count = 0;
+static uint8_t g_triangle_count = 0;
+static uint8_t g_triangulation_valid = 0;
 static uint8_t g_matrix_valid = 0;
 static uint8_t g_calib_dirty = 0;
 static float g_pitch_coeff[3] = {1.0f, 0.0f, 0.0f};
@@ -31,10 +42,13 @@ typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t sample_count;
+    uint32_t triangle_count;
+    uint32_t triangulation_valid;
     uint32_t matrix_valid;
     float pitch_coeff[3];
     float yaw_coeff[3];
     CalibSample samples[CALIB_MAX_SAMPLES];
+    TriIndex triangles[CALIB_MAX_TRIANGLES];
     uint32_t crc32;
 } CalibFlashBlob;
 
@@ -63,6 +77,8 @@ static uint8_t saveCalibrationToFlash(void)
     blob.magic = CALIB_FLASH_MAGIC;
     blob.version = CALIB_FLASH_VERSION;
     blob.sample_count = g_calib_sample_count;
+    blob.triangle_count = g_triangle_count;
+    blob.triangulation_valid = g_triangulation_valid;
     blob.matrix_valid = g_matrix_valid;
 
     for (uint8_t i = 0; i < 3; i++) {
@@ -71,6 +87,9 @@ static uint8_t saveCalibrationToFlash(void)
     }
     for (uint8_t i = 0; i < CALIB_MAX_SAMPLES; i++) {
         blob.samples[i] = g_calib_samples[i];
+    }
+    for (uint8_t i = 0; i < CALIB_MAX_TRIANGLES; i++) {
+        blob.triangles[i] = g_triangles[i];
     }
 
     blob.crc32 = 0u;
@@ -115,6 +134,9 @@ static uint8_t loadCalibrationFromFlash(void)
     if (blob->sample_count > CALIB_MAX_SAMPLES) {
         return 0;
     }
+    if (blob->triangle_count > CALIB_MAX_TRIANGLES) {
+        return 0;
+    }
 
     uint32_t expected_crc = crc32_compute((const uint8_t *)blob, (uint32_t)(sizeof(CalibFlashBlob) - sizeof(uint32_t)));
     if (expected_crc != blob->crc32) {
@@ -122,6 +144,8 @@ static uint8_t loadCalibrationFromFlash(void)
     }
 
     g_calib_sample_count = (uint8_t)blob->sample_count;
+    g_triangle_count = (uint8_t)blob->triangle_count;
+    g_triangulation_valid = (uint8_t)(blob->triangulation_valid ? 1u : 0u);
     g_matrix_valid = (uint8_t)(blob->matrix_valid ? 1u : 0u);
     for (uint8_t i = 0; i < 3; i++) {
         g_pitch_coeff[i] = blob->pitch_coeff[i];
@@ -130,9 +154,147 @@ static uint8_t loadCalibrationFromFlash(void)
     for (uint8_t i = 0; i < CALIB_MAX_SAMPLES; i++) {
         g_calib_samples[i] = blob->samples[i];
     }
+    for (uint8_t i = 0; i < CALIB_MAX_TRIANGLES; i++) {
+        g_triangles[i] = blob->triangles[i];
+    }
 
     g_calib_dirty = 0;
     return 1;
+}
+
+static uint8_t solveBarycentric(uint8_t i0, uint8_t i1, uint8_t i2, float x, float y, float *l0, float *l1, float *l2)
+{
+    const CalibSample *p0 = &g_calib_samples[i0];
+    const CalibSample *p1 = &g_calib_samples[i1];
+    const CalibSample *p2 = &g_calib_samples[i2];
+
+    float den = (p1->yaw - p2->yaw) * (p0->pitch - p2->pitch) +
+                (p2->pitch - p1->pitch) * (p0->yaw - p2->yaw);
+    if (fabsf(den) < 1e-6f) {
+        return 0;
+    }
+
+    *l0 = ((p1->yaw - p2->yaw) * (x - p2->pitch) + (p2->pitch - p1->pitch) * (y - p2->yaw)) / den;
+    *l1 = ((p2->yaw - p0->yaw) * (x - p2->pitch) + (p0->pitch - p2->pitch) * (y - p2->yaw)) / den;
+    *l2 = 1.0f - *l0 - *l1;
+    return 1;
+}
+
+static void rebuildTriangulation(void)
+{
+    g_triangle_count = 0;
+    g_triangulation_valid = 0;
+
+    if (g_calib_sample_count < 3) {
+        return;
+    }
+
+    for (uint8_t i = 0; i < g_calib_sample_count; i++) {
+        for (uint8_t j = (uint8_t)(i + 1); j < g_calib_sample_count; j++) {
+            for (uint8_t k = (uint8_t)(j + 1); k < g_calib_sample_count; k++) {
+                float ax = g_calib_samples[i].pitch;
+                float ay = g_calib_samples[i].yaw;
+                float bx = g_calib_samples[j].pitch;
+                float by = g_calib_samples[j].yaw;
+                float cx = g_calib_samples[k].pitch;
+                float cy = g_calib_samples[k].yaw;
+
+                float area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+                if (fabsf(area2) < 1e-6f) {
+                    continue;
+                }
+
+                float d = 2.0f * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+                if (fabsf(d) < 1e-6f) {
+                    continue;
+                }
+
+                float a2 = ax * ax + ay * ay;
+                float b2 = bx * bx + by * by;
+                float c2 = cx * cx + cy * cy;
+                float ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+                float uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+                float r2 = (ux - ax) * (ux - ax) + (uy - ay) * (uy - ay);
+
+                uint8_t valid = 1;
+                for (uint8_t m = 0; m < g_calib_sample_count; m++) {
+                    if (m == i || m == j || m == k) {
+                        continue;
+                    }
+                    float dx = g_calib_samples[m].pitch - ux;
+                    float dy = g_calib_samples[m].yaw - uy;
+                    float dist2 = dx * dx + dy * dy;
+                    if (dist2 < (r2 - 1e-5f)) {
+                        valid = 0;
+                        break;
+                    }
+                }
+
+                if (valid) {
+                    if (g_triangle_count >= CALIB_MAX_TRIANGLES) {
+                        g_triangulation_valid = (g_triangle_count > 0) ? 1 : 0;
+                        g_calib_dirty = 1;
+                        return;
+                    }
+                    g_triangles[g_triangle_count].i0 = i;
+                    g_triangles[g_triangle_count].i1 = j;
+                    g_triangles[g_triangle_count].i2 = k;
+                    g_triangles[g_triangle_count].reserve = 0;
+                    g_triangle_count++;
+                }
+            }
+        }
+    }
+
+    g_triangulation_valid = (g_triangle_count > 0) ? 1 : 0;
+    g_calib_dirty = 1;
+}
+
+static uint8_t interpolateByTriangulation(float pitch, float yaw, float *outPitch, float *outYaw)
+{
+    if (!g_triangulation_valid || g_triangle_count == 0) {
+        return 0;
+    }
+
+    int16_t best_idx = -1;
+    float best_area = 0.0f;
+    float best_l0 = 0.0f, best_l1 = 0.0f, best_l2 = 0.0f;
+
+    for (uint8_t t = 0; t < g_triangle_count; t++) {
+        float l0, l1, l2;
+        if (!solveBarycentric(g_triangles[t].i0, g_triangles[t].i1, g_triangles[t].i2, pitch, yaw, &l0, &l1, &l2)) {
+            continue;
+        }
+
+        if (l0 >= -1e-3f && l1 >= -1e-3f && l2 >= -1e-3f) {
+            const CalibSample *p0 = &g_calib_samples[g_triangles[t].i0];
+            const CalibSample *p1 = &g_calib_samples[g_triangles[t].i1];
+            const CalibSample *p2 = &g_calib_samples[g_triangles[t].i2];
+            float area = fabsf((p1->pitch - p0->pitch) * (p2->yaw - p0->yaw) -
+                               (p1->yaw - p0->yaw) * (p2->pitch - p0->pitch));
+
+            if (best_idx < 0 || area < best_area) {
+                best_idx = (int16_t)t;
+                best_area = area;
+                best_l0 = l0;
+                best_l1 = l1;
+                best_l2 = l2;
+            }
+        }
+    }
+
+    if (best_idx >= 0) {
+        const TriIndex *tri = &g_triangles[(uint8_t)best_idx];
+        const CalibSample *p0 = &g_calib_samples[tri->i0];
+        const CalibSample *p1 = &g_calib_samples[tri->i1];
+        const CalibSample *p2 = &g_calib_samples[tri->i2];
+
+        *outPitch = best_l0 * p0->vPitch + best_l1 * p1->vPitch + best_l2 * p2->vPitch;
+        *outYaw = best_l0 * p0->vYaw + best_l1 * p1->vYaw + best_l2 * p2->vYaw;
+        return 1;
+    }
+
+    return 0;
 }
 
 static uint8_t solve3x3(float a[3][3], float b[3], float out[3])
@@ -263,11 +425,15 @@ static void addCalibSample(float pitch, float yaw, float outPitch, float outYaw)
         g_calib_samples[CALIB_MAX_SAMPLES - 1].vPitch = outPitch;
         g_calib_samples[CALIB_MAX_SAMPLES - 1].vYaw = outYaw;
     }
+
+    g_calib_dirty = 1;
 }
 
 static void resetCalibSamples(void)
 {
     g_calib_sample_count = 0;
+    g_triangle_count = 0;
+    g_triangulation_valid = 0;
     g_matrix_valid = 0;
     g_calib_dirty = 1;
 }
@@ -303,6 +469,9 @@ void laserInit(void)
     }
 
     (void)loadCalibrationFromFlash();
+    if (!g_triangulation_valid && g_calib_sample_count >= 3) {
+        rebuildTriangulation();
+    }
 }
 void laserUpdate(void)
 {
@@ -343,11 +512,13 @@ void laserUpdate(void)
         }else if(lastS1 == 2 && (lastMode == 1 || lastMode == 2)){
             addCalibSample(Pitch_cmd, Yaw_cmd, vPitch, vYaw);
             updateMatrixFromSamples();
+            rebuildTriangulation();
         }
         laserSetAngle(Pitch_cmd, Yaw_cmd);
     }
 
-    if (lastS1 == 2 && rc_ctrl.rc.s[1] == 3 && g_matrix_valid && g_calib_dirty) {
+    if (lastS1 == 2 && rc_ctrl.rc.s[1] == 3 && g_calib_dirty &&
+        (g_triangulation_valid || g_matrix_valid || g_calib_sample_count > 0)) {
         if (saveCalibrationToFlash()) {
             g_calib_dirty = 0;
             HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_SET);
@@ -388,9 +559,29 @@ void DACoutput(void)
 }
 
 void laserSetAngle(float pitch, float yaw){
-    if (g_matrix_valid) {
+    float outPitch = 0.0f;
+    float outYaw = 0.0f;
+
+    if (interpolateByTriangulation(pitch, yaw, &outPitch, &outYaw)) {
+        vPitch = outPitch;
+        vYaw = outYaw;
+    } else if (g_matrix_valid) {
         vPitch = g_pitch_coeff[0] * pitch + g_pitch_coeff[1] * yaw + g_pitch_coeff[2];
         vYaw = g_yaw_coeff[0] * pitch + g_yaw_coeff[1] * yaw + g_yaw_coeff[2];
+    } else if (g_calib_sample_count > 0) {
+        uint8_t best = 0;
+        float best_d2 = 1e30f;
+        for (uint8_t i = 0; i < g_calib_sample_count; i++) {
+            float dx = pitch - g_calib_samples[i].pitch;
+            float dy = yaw - g_calib_samples[i].yaw;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best = i;
+            }
+        }
+        vPitch = g_calib_samples[best].vPitch;
+        vYaw = g_calib_samples[best].vYaw;
     } else {
         vPitch = v0k * pitch + v0b;
         vYaw = v1k * yaw + v1b;
