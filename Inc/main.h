@@ -60,6 +60,8 @@ void Error_Handler(void);
 /* Private defines -----------------------------------------------------------*/
 #define LDAC_Pin GPIO_PIN_0
 #define LDAC_GPIO_Port GPIOF
+#define LASER_Pin GPIO_PIN_8
+#define LASER_GPIO_Port GPIOC
 #define CLR_Pin GPIO_PIN_1
 #define CLR_GPIO_Port GPIOF
 #define LED_R_Pin GPIO_PIN_12

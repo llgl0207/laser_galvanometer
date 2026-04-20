@@ -1,12 +1,15 @@
 {
     "folders": [
-		{
-			"path": "MDK-ARM"
-		},
-		{
-			"path": "."
-		}
-	],
+        {
+            "path": "MDK-ARM"
+        },
+        {
+            "path": "."
+        },
+        {
+            "path": "D:/Program Files/MVS"
+        }
+    ],
     "settings": {
         "terminal.integrated.shellIntegration.enabled": false,
         "clangd.arguments": [

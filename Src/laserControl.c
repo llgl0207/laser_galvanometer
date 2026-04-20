@@ -74,6 +74,8 @@ typedef struct {
     uint32_t crc32;
 } CalibFlashBlob;
 
+static CalibFlashBlob g_flash_blob;
+
 struct calibPoint{
     float pitch,yaw;
     float vPitch,vYaw;
@@ -94,28 +96,29 @@ static uint32_t crc32_compute(const uint8_t *data, uint32_t len)
 
 static uint8_t saveCalibrationToFlash(void)
 {
-    CalibFlashBlob blob;
-    blob.magic = CALIB_FLASH_MAGIC;
-    blob.version = CALIB_FLASH_VERSION;
-    blob.sample_count = g_calib_sample_count;
-    blob.triangle_count = g_triangle_count;
-    blob.triangulation_valid = g_triangulation_valid;
-    blob.matrix_valid = g_matrix_valid;
+    CalibFlashBlob *blob = &g_flash_blob;
+    blob->magic = CALIB_FLASH_MAGIC;
+    blob->version = CALIB_FLASH_VERSION;
+    blob->sample_count = g_calib_sample_count;
+    blob->triangle_count = g_triangle_count;
+    blob->triangulation_valid = g_triangulation_valid;
+    blob->matrix_valid = g_matrix_valid;
 
     for (uint8_t i = 0; i < 3; i++) {
-        blob.pitch_coeff[i] = g_pitch_coeff[i];
-        blob.yaw_coeff[i] = g_yaw_coeff[i];
+        blob->pitch_coeff[i] = g_pitch_coeff[i];
+        blob->yaw_coeff[i] = g_yaw_coeff[i];
     }
     for (uint8_t i = 0; i < CALIB_MAX_SAMPLES; i++) {
-        blob.samples[i] = g_calib_samples[i];
+        blob->samples[i] = g_calib_samples[i];
     }
     for (uint16_t i = 0; i < CALIB_MAX_TRIANGLES; i++) {
-        blob.triangles[i] = g_triangles[i];
+        blob->triangles[i] = g_triangles[i];
     }
 
-    blob.crc32 = 0u;
-    blob.crc32 = crc32_compute((const uint8_t *)&blob, (uint32_t)(sizeof(CalibFlashBlob) - sizeof(uint32_t)));
+    blob->crc32 = 0u;
+    blob->crc32 = crc32_compute((const uint8_t *)blob, (uint32_t)(sizeof(CalibFlashBlob) - sizeof(uint32_t)));
 
+    __disable_irq();
     HAL_FLASH_Unlock();
 
     FLASH_EraseInitTypeDef erase = {0};
@@ -127,21 +130,24 @@ static uint8_t saveCalibrationToFlash(void)
 
     if (HAL_FLASHEx_Erase(&erase, &sector_error) != HAL_OK) {
         HAL_FLASH_Lock();
+        __enable_irq();
         return 0;
     }
 
-    const uint32_t *src = (const uint32_t *)&blob;
+    const uint32_t *src = (const uint32_t *)blob;
     uint32_t words = (uint32_t)(sizeof(CalibFlashBlob) / sizeof(uint32_t));
     uint32_t addr = CALIB_FLASH_ADDR;
     for (uint32_t i = 0; i < words; i++) {
         if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr, src[i]) != HAL_OK) {
             HAL_FLASH_Lock();
+            __enable_irq();
             return 0;
         }
         addr += 4u;
     }
 
     HAL_FLASH_Lock();
+    __enable_irq();
     return 1;
 }
 
@@ -606,10 +612,6 @@ void laserUpdate(void)
     uint8_t isManualCalib = (rc_ctrl.rc.s[0]==1 || rc_ctrl.rc.s[0]==2) && (rc_ctrl.rc.s[1]==1 || rc_ctrl.rc.s[1]==2);
 
     if(isManualCalib){
-        if(lastMode == 3){
-            vYaw = 0.0f;
-            vPitch = 0.0f;
-        }
         //vPitch += rc_ctrl.rc.ch[3] * 0.0001f;
         vYaw += rc_ctrl.rc.ch[2] * 0.0001f;
         vPitch += rc_ctrl.rc.ch[1] * 0.00001f;
