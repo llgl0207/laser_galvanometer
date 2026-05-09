@@ -198,8 +198,15 @@ void CDC_Receive_Callback(uint8_t *Buf, uint32_t *Len){
 		  fireAdvise = Buf[1];
 		  if(fireAdvise) HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_SET);
 		  else HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_RESET);
-		  memcpy(&Pitch_cmd, &Buf[2],4);
-		  memcpy(&Yaw_cmd, &Buf[6],4);
+      float tempPicth = 0, tempYaw = 0;
+      memcpy(&tempPicth, &Buf[2],4);
+      memcpy(&tempYaw, &Buf[6],4);
+      if(tempPicth != 0 && tempYaw != 0){
+        Pitch_cmd = tempPicth;
+        Yaw_cmd = tempYaw;
+      }
+//		  memcpy(&Pitch_cmd, &Buf[2],4);
+//		  memcpy(&Yaw_cmd, &Buf[6],4);
 //		  memcpy(&targetPitch, &Buf[2],4);
 //		  memcpy(&targetYaw, &Buf[6],4);
 		  // targetPitch 	= 52.73 * Pitch_cmd - 0.8292;

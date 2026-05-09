@@ -42,6 +42,8 @@ typedef struct {
 #define BW_MAX_POINTS (CALIB_MAX_SAMPLES + 3)
 #define BW_MAX_TRI_WORK (CALIB_MAX_TRIANGLES + CALIB_MAX_SAMPLES)
 #define BW_MAX_EDGE_WORK (BW_MAX_TRI_WORK * 3)
+#define MLS_NEIGHBOR_COUNT 8
+#define MLS_WEIGHT_EPS 1e-5f
 #define CALIB_FLASH_MAGIC   0x43414C42u  /* 'CALB' */
 #define CALIB_FLASH_VERSION 0x00020000u
 #define CALIB_FLASH_ADDR    0x080E0000u  /* STM32F407 sector 11 */
@@ -482,6 +484,104 @@ static uint8_t solve3x3(float a[3][3], float b[3], float out[3])
     return 1;
 }
 
+static uint8_t interpolateByMLS(float pitch, float yaw, float *outPitch, float *outYaw)
+{
+    if (g_calib_sample_count == 0u) {
+        return 0;
+    }
+
+    if (g_calib_sample_count == 1u) {
+        *outPitch = g_calib_samples[0].vPitch;
+        *outYaw = g_calib_samples[0].vYaw;
+        return 1;
+    }
+
+    uint8_t k = g_calib_sample_count;
+    if (k > MLS_NEIGHBOR_COUNT) {
+        k = MLS_NEIGHBOR_COUNT;
+    }
+
+    uint8_t nearest_idx[MLS_NEIGHBOR_COUNT];
+    float nearest_d2[MLS_NEIGHBOR_COUNT];
+    for (uint8_t i = 0; i < k; i++) {
+        nearest_idx[i] = 0u;
+        nearest_d2[i] = 1e30f;
+    }
+
+    for (uint8_t i = 0; i < g_calib_sample_count; i++) {
+        float dx = pitch - g_calib_samples[i].pitch;
+        float dy = yaw - g_calib_samples[i].yaw;
+        float d2 = dx * dx + dy * dy;
+
+        if (d2 < nearest_d2[k - 1u]) {
+            uint8_t pos = (uint8_t)(k - 1u);
+            while (pos > 0u && d2 < nearest_d2[(uint8_t)(pos - 1u)]) {
+                nearest_d2[pos] = nearest_d2[(uint8_t)(pos - 1u)];
+                nearest_idx[pos] = nearest_idx[(uint8_t)(pos - 1u)];
+                pos--;
+            }
+            nearest_d2[pos] = d2;
+            nearest_idx[pos] = i;
+        }
+    }
+
+    float ata[3][3] = {{0.0f}};
+    float atb_pitch[3] = {0.0f, 0.0f, 0.0f};
+    float atb_yaw[3] = {0.0f, 0.0f, 0.0f};
+
+    for (uint8_t n = 0; n < k; n++) {
+        const CalibSample *s = &g_calib_samples[nearest_idx[n]];
+        float x[3] = {s->pitch, s->yaw, 1.0f};
+        float w = 1.0f / (nearest_d2[n] + MLS_WEIGHT_EPS);
+
+        for (uint8_t r = 0; r < 3; r++) {
+            for (uint8_t c = 0; c < 3; c++) {
+                ata[r][c] += w * x[r] * x[c];
+            }
+            atb_pitch[r] += w * x[r] * s->vPitch;
+            atb_yaw[r] += w * x[r] * s->vYaw;
+        }
+    }
+
+    float ata_for_pitch[3][3];
+    float ata_for_yaw[3][3];
+    for (uint8_t r = 0; r < 3; r++) {
+        for (uint8_t c = 0; c < 3; c++) {
+            ata_for_pitch[r][c] = ata[r][c];
+            ata_for_yaw[r][c] = ata[r][c];
+        }
+    }
+
+    float pitch_coeff[3];
+    float yaw_coeff[3];
+    if (solve3x3(ata_for_pitch, atb_pitch, pitch_coeff) &&
+        solve3x3(ata_for_yaw, atb_yaw, yaw_coeff)) {
+        *outPitch = pitch_coeff[0] * pitch + pitch_coeff[1] * yaw + pitch_coeff[2];
+        *outYaw = yaw_coeff[0] * pitch + yaw_coeff[1] * yaw + yaw_coeff[2];
+        return 1;
+    }
+
+    /* Fallback to inverse-distance weighted average if local fit is ill-conditioned. */
+    float w_sum = 0.0f;
+    float vp_sum = 0.0f;
+    float vy_sum = 0.0f;
+    for (uint8_t n = 0; n < k; n++) {
+        const CalibSample *s = &g_calib_samples[nearest_idx[n]];
+        float w = 1.0f / (nearest_d2[n] + MLS_WEIGHT_EPS);
+        w_sum += w;
+        vp_sum += w * s->vPitch;
+        vy_sum += w * s->vYaw;
+    }
+
+    if (w_sum <= 0.0f) {
+        return 0;
+    }
+
+    *outPitch = vp_sum / w_sum;
+    *outYaw = vy_sum / w_sum;
+    return 1;
+}
+
 static void updateMatrixFromSamples(void)
 {
     if (g_calib_sample_count < 3) {
@@ -690,7 +790,10 @@ void laserSetAngle(float pitch, float yaw){
     float outPitch = 0.0f;
     float outYaw = 0.0f;
 
-    if (interpolateByTriangulation(pitch, yaw, &outPitch, &outYaw)) {
+    if (g_calib_sample_count >= 3 && interpolateByMLS(pitch, yaw, &outPitch, &outYaw)) {
+        vPitch = outPitch;
+        vYaw = outYaw;
+    } else if (interpolateByTriangulation(pitch, yaw, &outPitch, &outYaw)) {
         vPitch = outPitch;
         vYaw = outYaw;
     } else if (g_matrix_valid) {
